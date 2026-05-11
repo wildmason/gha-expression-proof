@@ -1,0 +1,23 @@
+name: Released Action Smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  action-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: wildmason/gha-expression-proof@v1
+        with:
+          mode: eval
+          expr: "github.ref == 'refs/heads/main'"
+          context-json: |
+            github={"ref":"refs/heads/main"}
+          format: json
+          output: target/action-smoke.json
+      - name: Check receipt
+        run: jq -e '.result == true and .summary.failed == 0' target/action-smoke.json

@@ -1,0 +1,18 @@
+{
+  "ref": "refs/heads/main",
+  "ref_name": "main",
+  "sha": "2222222222222222222222222222222222222222",
+  "event_name": "issues",
+  "event": {
+    "issue": {
+      "labels": [
+        {
+          "name": "bug"
+        },
+        {
+          "name": "help wanted"
+        }
+      ]
+    }
+  }
+}
