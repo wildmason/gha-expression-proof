@@ -1,3 +1,4 @@
+use crate::text::parse_number;
 use anyhow::{Result, bail};
 use serde_json::{Number, Value};
 
@@ -59,7 +60,7 @@ pub fn lex(input: &str) -> Result<Vec<Token>> {
                 i += 1;
                 TokenKind::RBracket
             }
-            '.' => {
+            '.' if !can_start_value(tokens.last()) => {
                 i += 1;
                 TokenKind::Dot
             }
@@ -113,7 +114,7 @@ pub fn lex(input: &str) -> Result<Vec<Token>> {
                 TokenKind::Literal(Value::String(literal))
             }
             '"' => bail!("double-quoted strings are not valid GitHub Actions expressions"),
-            '-' | '0'..='9' => {
+            '-' | '+' | '.' | '0'..='9' => {
                 let (literal, next) = number_literal(input, &chars, i)?;
                 i = next;
                 TokenKind::Literal(literal)
@@ -121,7 +122,14 @@ pub fn lex(input: &str) -> Result<Vec<Token>> {
             c if is_ident_start(c) => {
                 let (ident, next) = identifier(input, &chars, i);
                 i = next;
+                let is_property =
+                    matches!(tokens.last(), Some(token) if token.kind == TokenKind::Dot);
                 match ident.to_ascii_lowercase().as_str() {
+                    _ if is_property => TokenKind::Ident(ident),
+                    // GitHub reads these two as numbers. JSON cannot hold them.
+                    _ if matches!(ident.as_str(), "NaN" | "Infinity") => {
+                        bail!("the number `{ident}` is not supported")
+                    }
                     "true" => TokenKind::Literal(Value::Bool(true)),
                     "false" => TokenKind::Literal(Value::Bool(false)),
                     "null" => TokenKind::Literal(Value::Null),
@@ -166,67 +174,50 @@ fn string_literal(chars: &[(usize, char)], start: usize) -> Result<(String, usiz
     )
 }
 
+/// The runner reads a number up to the next space, bracket or operator.
 fn number_literal(input: &str, chars: &[(usize, char)], start: usize) -> Result<(Value, usize)> {
-    let mut i = start;
-    if peek_char(chars, i) == Some('-') {
+    let mut i = start + 1;
+    while matches!(peek_char(chars, i), Some(c) if !ends_number(c)) {
         i += 1;
     }
+    let text = &input[chars[start].0..end_offset(input, chars, i)];
+    match parse_number(text).and_then(json_number) {
+        Some(number) => Ok((Value::Number(number), i)),
+        None => bail!("invalid number literal `{text}`"),
+    }
+}
 
-    if peek_char(chars, i) == Some('0') && matches!(peek_char(chars, i + 1), Some('x' | 'X')) {
-        i += 2;
-        let hex_start = i;
-        while matches!(peek_char(chars, i), Some(c) if c.is_ascii_hexdigit()) {
-            i += 1;
-        }
-        if i == hex_start {
-            bail!("hex number literal must contain at least one digit");
-        }
-        let slice = &input[chars[start].0..end_offset(input, chars, i)];
-        let negative = slice.starts_with('-');
-        let digits = slice
-            .trim_start_matches('-')
-            .trim_start_matches("0x")
-            .trim_start_matches("0X");
-        let mut value = i128::from_str_radix(digits, 16)?;
-        if negative {
-            value = -value;
-        }
-        return Ok((Value::Number(Number::from(value as i64)), i));
-    }
+fn ends_number(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '(' | ')' | '[' | ']' | ',' | '!' | '<' | '>' | '=' | '&' | '|'
+        )
+}
 
-    while matches!(peek_char(chars, i), Some(c) if c.is_ascii_digit()) {
-        i += 1;
+/// A number without a fraction is an integer in a receipt.
+fn json_number(value: f64) -> Option<Number> {
+    const LARGEST_EXACT_INTEGER: f64 = 9_007_199_254_740_991.0;
+    if value.fract() == 0.0 && value.abs() <= LARGEST_EXACT_INTEGER {
+        Some(Number::from(value as i64))
+    } else {
+        Number::from_f64(value)
     }
-    if peek_char(chars, i) == Some('.') {
-        i += 1;
-        while matches!(peek_char(chars, i), Some(c) if c.is_ascii_digit()) {
-            i += 1;
-        }
-    }
-    if matches!(peek_char(chars, i), Some('e' | 'E')) {
-        i += 1;
-        if matches!(peek_char(chars, i), Some('+' | '-')) {
-            i += 1;
-        }
-        let exp_start = i;
-        while matches!(peek_char(chars, i), Some(c) if c.is_ascii_digit()) {
-            i += 1;
-        }
-        if i == exp_start {
-            bail!("exponent must contain at least one digit");
-        }
-    }
+}
 
-    let slice = &input[chars[start].0..end_offset(input, chars, i)];
-    let value = serde_json::from_str::<Value>(slice).or_else(|_| {
-        slice
-            .parse::<f64>()
-            .ok()
-            .and_then(Number::from_f64)
-            .map(Value::Number)
-            .ok_or_else(|| anyhow::anyhow!("invalid number literal `{slice}`"))
-    })?;
-    Ok((value, i))
+/// A `.` starts a number where a value can start, as in `.5`. After a value it
+/// asks for a property.
+fn can_start_value(previous: Option<&Token>) -> bool {
+    !matches!(
+        previous.map(|token| &token.kind),
+        Some(
+            TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::Star
+                | TokenKind::Ident(_)
+                | TokenKind::Literal(_)
+        )
+    )
 }
 
 fn identifier(input: &str, chars: &[(usize, char)], start: usize) -> (String, usize) {

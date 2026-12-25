@@ -1,21 +1,18 @@
 use crate::ast::{AccessSegment, BinaryOp, Expr, UnaryOp};
+use crate::hash_files::hash_files;
 use crate::model::{
     Check, EvaluationReceipt, ReceiptSummary, SCHEMA_VERSION, ToolInfo, value_type,
 };
 use crate::parser::{parse_expression, unwrap_expression};
 use crate::template::render_template;
-use crate::value::{GhaValue, loose_compare, loose_equal, string_for_render};
+use crate::text::{folded, pretty_json, result_text};
+use crate::value::{GhaValue, lookup, loose_compare, loose_equal};
 use crate::{TOOL_NAME, TOOL_VERSION};
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use camino::{Utf8Path, Utf8PathBuf};
+use anyhow::{Context, Result, bail, ensure};
+use camino::Utf8PathBuf;
 use chrono::Utc;
-use globset::{Glob, GlobSetBuilder};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
-use std::fs;
-use walkdir::WalkDir;
 
 #[derive(Debug, Clone)]
 pub struct EvaluationOptions {
@@ -143,9 +140,10 @@ pub fn evaluate_expression(expression: &str, options: &EvaluationOptions) -> Eva
                         "expression evaluated successfully",
                     ));
                     truthy = Some(value.truthy());
-                    result_type = Some(value_type(&value.json).to_owned());
-                    result_string = Some(string_for_render(&value.json));
-                    result = Some(value.json);
+                    let value = value.into_receipt_json();
+                    result_type = Some(value_type(&value).to_owned());
+                    result_string = Some(result_text(&value));
+                    result = Some(value);
                 }
                 Err(error) => {
                     checks.push(Check::fail("expression.evaluate", error.to_string()));
@@ -254,14 +252,12 @@ impl<'a> Evaluator<'a> {
     }
 
     fn eval_with_if_default(&mut self, expr: &Expr) -> Result<GhaValue> {
-        let value = self.eval(expr)?;
-        if self.options.if_condition && !expr.contains_status_function() {
-            Ok(GhaValue::new(Value::Bool(
-                self.status_success() && value.truthy(),
-            )))
-        } else {
-            Ok(value)
+        if !self.options.if_condition || expr.contains_status_function() {
+            return self.eval(expr);
         }
+        // GitHub reads `if: x` as `success() && (x)`, so `x` gets no value after
+        // a failure.
+        Ok(boolean(self.status_success() && self.eval(expr)?.truthy()))
     }
 
     fn into_checks(mut self) -> Vec<Check> {
@@ -286,7 +282,7 @@ impl<'a> Evaluator<'a> {
             Expr::Unary {
                 op: UnaryOp::Not,
                 expr,
-            } => Ok(GhaValue::new(Value::Bool(!self.eval(expr)?.truthy()))),
+            } => Ok(boolean(!self.eval(expr)?.truthy())),
             Expr::Binary { op, left, right } => self.binary(*op, left, right),
             Expr::Call { name, args } => self.call(name, args),
             Expr::Access { base, segment } => {
@@ -297,12 +293,10 @@ impl<'a> Evaluator<'a> {
     }
 
     fn variable(&self, name: &str) -> GhaValue {
-        self.options
-            .context
-            .get(name)
-            .cloned()
-            .map(|value| GhaValue::with_origin(value, name.to_owned()))
-            .unwrap_or_else(GhaValue::missing)
+        match lookup(&self.options.context, name) {
+            Some(value) => GhaValue::context(name, value.clone()),
+            None => GhaValue::missing(),
+        }
     }
 
     fn binary(&mut self, op: BinaryOp, left: &Expr, right: &Expr) -> Result<GhaValue> {
@@ -327,11 +321,7 @@ impl<'a> Evaluator<'a> {
                 let left = self.eval(left)?;
                 let right = self.eval(right)?;
                 let equal = loose_equal(&left, &right);
-                Ok(GhaValue::new(Value::Bool(if matches!(op, BinaryOp::Eq) {
-                    equal
-                } else {
-                    !equal
-                })))
+                Ok(boolean(equal == matches!(op, BinaryOp::Eq)))
             }
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                 let left = self.eval(left)?;
@@ -349,15 +339,58 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// `Index.cs` in the runner. After an object filter (`.*`), the next key
+    /// applies to each item, and an item without the key is left out.
     fn access(&mut self, base: GhaValue, segment: &AccessSegment) -> Result<GhaValue> {
-        match segment {
-            AccessSegment::Property(property) => Ok(access_property(base, property)),
-            AccessSegment::Wildcard => Ok(wildcard(base)),
-            AccessSegment::Index(index) => {
-                let index = self.eval(index)?;
-                Ok(access_index(base, &index.json))
-            }
+        let key = match segment {
+            AccessSegment::Wildcard => Key::Every,
+            AccessSegment::Property(name) => Key::One(text_value(name.clone())),
+            AccessSegment::Index(_) if !base.is_collection() => return Ok(GhaValue::missing()),
+            AccessSegment::Index(index) => Key::One(self.eval(index)?),
+        };
+        if base.is_filtered() {
+            let items = base.into_items().into_iter();
+            return Ok(GhaValue::filtered(
+                items.flat_map(|item| self.children(item, &key)).collect(),
+            ));
         }
+        let mut children = self.children(base, &key);
+        Ok(match key {
+            Key::Every => GhaValue::filtered(children),
+            Key::One(_) => children.pop().unwrap_or_else(GhaValue::missing),
+        })
+    }
+
+    /// An object takes the text of a key. A list takes its number.
+    fn children(&self, value: GhaValue, key: &Key) -> Vec<GhaValue> {
+        let child = match (key, &value.json) {
+            (Key::Every, _) => return value.into_items(),
+            (Key::One(key), Value::Object(_)) if !key.is_collection() => {
+                // The runner keeps the case of the names in `env`, except on
+                // Windows.
+                let is_windows = self
+                    .runner_os()
+                    .is_some_and(|os| os.eq_ignore_ascii_case("windows"));
+                let exact_case = value.is_context("env") && !is_windows;
+                value.into_property(&key.text(), exact_case)
+            }
+            (Key::One(key), Value::Array(_)) => {
+                let position = key.number().map(f64::floor);
+                position
+                    .filter(|position| (0.0..=f64::from(i32::MAX)).contains(position))
+                    .and_then(|position| value.into_items().into_iter().nth(position as usize))
+            }
+            _ => None,
+        };
+        child.into_iter().collect()
+    }
+
+    fn runner_os(&self) -> Option<&str> {
+        self.context_text("runner", "os")
+    }
+
+    fn context_text(&self, context: &str, name: &str) -> Option<&str> {
+        lookup(lookup(&self.options.context, context)?, name)?.as_str()
     }
 
     fn call(&mut self, name: &str, args: &[Expr]) -> Result<GhaValue> {
@@ -365,39 +398,31 @@ impl<'a> Evaluator<'a> {
             "contains" => {
                 ensure!(args.len() == 2, "contains() expects 2 arguments");
                 let search = self.eval(&args[0])?;
+                if !search.is_collection() {
+                    return self.compare_texts(&search, &args[1], |text, item| text.contains(item));
+                }
+                // An object holds nothing. The items of a list follow `==`.
+                if !matches!(&search.json, Value::Array(items) if !items.is_empty()) {
+                    return Ok(boolean(false));
+                }
                 let item = self.eval(&args[1])?;
-                Ok(GhaValue::new(Value::Bool(contains(
-                    &search.json,
-                    &item.json,
-                ))))
+                let items = search.into_items();
+                Ok(boolean(items.iter().any(|value| loose_equal(&item, value))))
             }
             "startswith" => {
                 ensure!(args.len() == 2, "startsWith() expects 2 arguments");
                 let search = self.eval(&args[0])?;
-                let item = self.eval(&args[1])?;
-                Ok(GhaValue::new(Value::Bool(
-                    lowercase_string(&search.json).starts_with(&lowercase_string(&item.json)),
-                )))
+                self.compare_texts(&search, &args[1], |text, start| text.starts_with(start))
             }
             "endswith" => {
                 ensure!(args.len() == 2, "endsWith() expects 2 arguments");
                 let search = self.eval(&args[0])?;
-                let item = self.eval(&args[1])?;
-                Ok(GhaValue::new(Value::Bool(
-                    lowercase_string(&search.json).ends_with(&lowercase_string(&item.json)),
-                )))
+                self.compare_texts(&search, &args[1], |text, end| text.ends_with(end))
             }
             "format" => {
-                ensure!(args.len() >= 2, "format() expects at least 2 arguments");
-                let template = self.eval(&args[0])?;
-                let replacements = args[1..]
-                    .iter()
-                    .map(|arg| self.eval(arg).map(|value| string_for_render(&value.json)))
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(GhaValue::new(Value::String(format_function(
-                    &string_for_render(&template.json),
-                    &replacements,
-                )?)))
+                ensure!(!args.is_empty(), "format() expects at least 1 argument");
+                let template = self.eval(&args[0])?.text();
+                Ok(text_value(self.format(&template, &args[1..])?))
             }
             "join" => {
                 ensure!(
@@ -405,26 +430,30 @@ impl<'a> Evaluator<'a> {
                     "join() expects 1 or 2 arguments"
                 );
                 let value = self.eval(&args[0])?;
-                let separator = if let Some(arg) = args.get(1) {
-                    string_for_render(&self.eval(arg)?.json)
-                } else {
-                    ",".to_owned()
-                };
-                Ok(GhaValue::new(Value::String(join_function(
-                    &value.json,
-                    &separator,
-                ))))
+                Ok(text_value(match &value.json {
+                    Value::Object(_) => String::new(),
+                    Value::Array(_) => {
+                        let items = value.into_items();
+                        let separator = match args.get(1) {
+                            Some(separator) if items.len() > 1 => Some(self.eval(separator)?),
+                            _ => None,
+                        };
+                        let separator = separator
+                            .filter(|separator| !separator.is_collection())
+                            .map_or_else(|| ",".to_owned(), |separator| separator.text());
+                        let texts = items.iter().map(GhaValue::text).collect::<Vec<_>>();
+                        texts.join(&separator)
+                    }
+                    _ => value.text(),
+                }))
             }
             "tojson" => {
                 ensure!(args.len() == 1, "toJSON() expects 1 argument");
-                Ok(GhaValue::new(Value::String(serde_json::to_string_pretty(
-                    &self.eval(&args[0])?.json,
-                )?)))
+                Ok(text_value(pretty_json(&self.eval(&args[0])?.json)))
             }
             "fromjson" => {
                 ensure!(args.len() == 1, "fromJSON() expects 1 argument");
-                let value = self.eval(&args[0])?;
-                let raw = string_for_render(&value.json);
+                let raw = self.eval(&args[0])?.text();
                 Ok(GhaValue::new(
                     serde_json::from_str(&raw)
                         .with_context(|| "fromJSON() input is not valid JSON")?,
@@ -434,39 +463,95 @@ impl<'a> Evaluator<'a> {
                 ensure!(!args.is_empty(), "hashFiles() expects at least 1 argument");
                 let patterns = args
                     .iter()
-                    .map(|arg| self.eval(arg).map(|value| string_for_render(&value.json)))
+                    .map(|arg| self.eval(arg).map(|value| value.text()))
                     .collect::<Result<Vec<_>>>()?;
                 self.hash_files_used = true;
-                Ok(GhaValue::new(Value::String(hash_files(
-                    self.options.workspace.as_deref(),
+                let workspace = self.options.workspace.as_deref();
+                Ok(text_value(hash_files(
+                    workspace.context("hashFiles() requires --workspace")?,
+                    self.context_text("github", "workspace"),
+                    self.runner_os(),
                     &patterns,
-                )?)))
+                )?))
             }
             "case" => self.case_function(args),
             "success" => {
                 ensure!(args.is_empty(), "success() expects no arguments");
-                Ok(GhaValue::new(Value::Bool(self.status_success())))
+                Ok(boolean(self.status_success()))
             }
             "failure" => {
                 ensure!(args.is_empty(), "failure() expects no arguments");
-                Ok(GhaValue::new(Value::Bool(matches!(
+                Ok(boolean(matches!(
                     self.options.job_status,
                     JobStatus::Failure
-                ))))
+                )))
             }
             "cancelled" => {
                 ensure!(args.is_empty(), "cancelled() expects no arguments");
-                Ok(GhaValue::new(Value::Bool(matches!(
+                Ok(boolean(matches!(
                     self.options.job_status,
                     JobStatus::Cancelled
-                ))))
+                )))
             }
             "always" => {
                 ensure!(args.is_empty(), "always() expects no arguments");
-                Ok(GhaValue::new(Value::Bool(true)))
+                Ok(boolean(true))
             }
             other => bail!("unsupported function `{other}`"),
         }
+    }
+
+    /// Compares two texts without regard to case. A list or an object is not a
+    /// text and gives false.
+    fn compare_texts(
+        &mut self,
+        search: &GhaValue,
+        item: &Expr,
+        compare: impl Fn(&str, &str) -> bool,
+    ) -> Result<GhaValue> {
+        if search.is_collection() {
+            return Ok(boolean(false));
+        }
+        let item = self.eval(item)?;
+        Ok(boolean(
+            !item.is_collection() && compare(&folded(&search.text()), &folded(&item.text())),
+        ))
+    }
+
+    /// `Format.cs` in the runner. An argument gets a value only when the text
+    /// uses it.
+    fn format(&mut self, template: &str, args: &[Expr]) -> Result<String> {
+        let mut texts = vec![None; args.len()];
+        let mut out = String::new();
+        let mut rest = template;
+        while let Some(at) = rest.find(['{', '}']) {
+            out.push_str(&rest[..at]);
+            let (brace, after) = rest[at..].split_at(1);
+            if let Some(after) = after.strip_prefix(brace) {
+                out.push_str(brace);
+                rest = after;
+                continue;
+            }
+            let Some((digits, after)) = after.split_once('}').filter(|_| brace == "{") else {
+                bail!("format() text `{template}` has a `{brace}` without its pair");
+            };
+            let is_number = digits.bytes().all(|byte| byte.is_ascii_digit());
+            let Some(index) = digits.parse::<usize>().ok().filter(|_| is_number) else {
+                bail!("format() placeholder `{{{digits}}}` is not a number");
+            };
+            let Some(arg) = args.get(index) else {
+                bail!("format() placeholder {{{index}}} has no value");
+            };
+            let text = match texts[index].take() {
+                Some(text) => text,
+                None => self.eval(arg)?.text(),
+            };
+            out.push_str(&text);
+            texts[index] = Some(text);
+            rest = after;
+        }
+        out.push_str(rest);
+        Ok(out)
     }
 
     fn case_function(&mut self, args: &[Expr]) -> Result<GhaValue> {
@@ -476,7 +561,10 @@ impl<'a> Evaluator<'a> {
         );
 
         for pair in args[..args.len() - 1].chunks(2) {
-            if self.eval(&pair[0])?.truthy() {
+            let Value::Bool(predicate) = self.eval(&pair[0])?.json else {
+                bail!("case() expects a boolean value for each predicate");
+            };
+            if predicate {
                 return self.eval(&pair[1]);
             }
         }
@@ -489,197 +577,18 @@ impl<'a> Evaluator<'a> {
     }
 }
 
-fn access_property(base: GhaValue, property: &str) -> GhaValue {
-    match base.json {
-        Value::Object(object) => object
-            .get(property)
-            .cloned()
-            .map(|value| {
-                let origin = base
-                    .origin
-                    .as_ref()
-                    .map(|origin| format!("{origin}.{property}"))
-                    .unwrap_or_else(|| property.to_owned());
-                GhaValue::with_origin(value, origin)
-            })
-            .unwrap_or_else(GhaValue::missing),
-        Value::Array(values) => {
-            let mapped = values
-                .into_iter()
-                .map(|value| access_property(GhaValue::new(value), property).json)
-                .collect::<Vec<_>>();
-            GhaValue::new(Value::Array(mapped))
-        }
-        _ => GhaValue::missing(),
-    }
+/// What follows a value in `value.name`, `value[index]` or `value.*`.
+enum Key {
+    One(GhaValue),
+    Every,
 }
 
-fn access_index(base: GhaValue, index: &Value) -> GhaValue {
-    match (base.json, index) {
-        (Value::Object(object), Value::String(key)) => object
-            .get(key)
-            .cloned()
-            .map(|value| GhaValue::with_origin(value, key.clone()))
-            .unwrap_or_else(GhaValue::missing),
-        (Value::Array(values), Value::Number(index)) => index
-            .as_u64()
-            .and_then(|index| values.get(index as usize).cloned())
-            .map(GhaValue::new)
-            .unwrap_or_else(GhaValue::missing),
-        (Value::Array(values), Value::String(index)) => index
-            .parse::<usize>()
-            .ok()
-            .and_then(|index| values.get(index).cloned())
-            .map(GhaValue::new)
-            .unwrap_or_else(GhaValue::missing),
-        _ => GhaValue::missing(),
-    }
+fn boolean(value: bool) -> GhaValue {
+    GhaValue::new(Value::Bool(value))
 }
 
-fn wildcard(base: GhaValue) -> GhaValue {
-    match base.json {
-        Value::Array(values) => GhaValue::new(Value::Array(values)),
-        Value::Object(object) => GhaValue::new(Value::Array(object.into_values().collect())),
-        _ => GhaValue::new(Value::Array(Vec::new())),
-    }
-}
-
-fn contains(search: &Value, item: &Value) -> bool {
-    let needle = lowercase_string(item);
-    match search {
-        Value::Array(values) => values
-            .iter()
-            .any(|value| lowercase_string(value).eq_ignore_ascii_case(&needle)),
-        _ => lowercase_string(search).contains(&needle),
-    }
-}
-
-fn lowercase_string(value: &Value) -> String {
-    string_for_render(value).to_ascii_lowercase()
-}
-
-fn format_function(template: &str, replacements: &[String]) -> Result<String> {
-    let chars = template.chars().collect::<Vec<_>>();
-    let mut out = String::new();
-    let mut i = 0;
-
-    while i < chars.len() {
-        match chars[i] {
-            '{' if chars.get(i + 1) == Some(&'{') => {
-                out.push('{');
-                i += 2;
-            }
-            '}' if chars.get(i + 1) == Some(&'}') => {
-                out.push('}');
-                i += 2;
-            }
-            '{' => {
-                i += 1;
-                let start = i;
-                while matches!(chars.get(i), Some(ch) if ch.is_ascii_digit()) {
-                    i += 1;
-                }
-                ensure!(
-                    chars.get(i) == Some(&'}'),
-                    "format() placeholder is not closed"
-                );
-                let index = chars[start..i]
-                    .iter()
-                    .collect::<String>()
-                    .parse::<usize>()?;
-                out.push_str(
-                    replacements
-                        .get(index)
-                        .ok_or_else(|| anyhow!("format() placeholder {{{index}}} has no value"))?,
-                );
-                i += 1;
-            }
-            ch => {
-                out.push(ch);
-                i += 1;
-            }
-        }
-    }
-
-    Ok(out)
-}
-
-fn join_function(value: &Value, separator: &str) -> String {
-    match value {
-        Value::Array(values) => values
-            .iter()
-            .map(string_for_render)
-            .collect::<Vec<_>>()
-            .join(separator),
-        _ => string_for_render(value),
-    }
-}
-
-fn hash_files(workspace: Option<&Utf8Path>, patterns: &[String]) -> Result<String> {
-    let workspace = workspace.context("hashFiles() requires --workspace")?;
-    let mut include = GlobSetBuilder::new();
-    let mut exclude = GlobSetBuilder::new();
-    let mut include_count = 0usize;
-
-    for pattern in patterns {
-        let pattern = pattern.trim();
-        ensure!(!pattern.is_empty(), "hashFiles() pattern cannot be empty");
-        let (negated, pattern) = pattern
-            .strip_prefix('!')
-            .map(|pattern| (true, pattern))
-            .unwrap_or((false, pattern));
-        let pattern = normalize_glob(pattern);
-        let glob =
-            Glob::new(&pattern).with_context(|| format!("invalid glob pattern {pattern}"))?;
-        if negated {
-            exclude.add(glob);
-        } else {
-            include_count += 1;
-            include.add(glob);
-        }
-    }
-
-    ensure!(
-        include_count > 0,
-        "hashFiles() requires at least one include pattern"
-    );
-
-    let include = include.build()?;
-    let exclude = exclude.build()?;
-    let mut matches = BTreeSet::new();
-
-    for entry in WalkDir::new(workspace).follow_links(false) {
-        let entry = entry?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = Utf8Path::from_path(entry.path()).context("workspace path is not UTF-8")?;
-        let rel = path.strip_prefix(workspace)?;
-        let rel_string = rel.as_str().replace('\\', "/");
-        if include.is_match(&rel_string) && !exclude.is_match(&rel_string) {
-            matches.insert(path.to_owned());
-        }
-    }
-
-    if matches.is_empty() {
-        return Ok(String::new());
-    }
-
-    let mut final_hash = Sha256::new();
-    for path in matches {
-        let bytes = fs::read(&path).with_context(|| format!("reading {path}"))?;
-        final_hash.update(Sha256::digest(&bytes));
-    }
-    Ok(format!("{:x}", final_hash.finalize()))
-}
-
-fn normalize_glob(pattern: &str) -> String {
-    let pattern = pattern.trim_start_matches('/').replace('\\', "/");
-    if pattern.starts_with("**/") || pattern.contains('/') {
-        pattern
-    } else {
-        format!("**/{pattern}")
-    }
+fn text_value(value: String) -> GhaValue {
+    GhaValue::new(Value::String(value))
 }
 
 fn context_names(context: &Value) -> Vec<String> {

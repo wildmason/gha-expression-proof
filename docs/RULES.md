@@ -11,4 +11,4 @@
 | `template.syntax` | pass/fail | Template parsing succeeded or failed. |
 | `template.evaluate` | pass/fail | Template interpolation succeeded or failed. |
 
-Failed checks make the CLI exit with status code `1`. Warnings are not currently emitted by the 1.0 rule set, but `--strict` is available for future-compatible gates that want warnings to be fatal.
+Failed checks make the CLI exit with status code `1`. Warnings are not currently emitted by the 1.x rule set, but `--strict` is available for future-compatible gates that want warnings to be fatal.

@@ -1,7 +1,7 @@
 use crate::ast::Expr;
 use crate::eval::{EvaluationOptions, Evaluator};
 use crate::parser::parse_expression;
-use crate::value::string_for_render;
+use crate::text::result_text;
 use anyhow::{Result, bail};
 
 pub fn render_template(
@@ -23,8 +23,13 @@ pub fn render_template(
         expr.collect_roots(references);
         let mut evaluator = Evaluator::new(options);
         let value = evaluator.eval_for_template(&expr)?;
-        out.push_str(&string_for_render(&value.json));
         pos = close + 2;
+        // GitHub reads text with an expression in it as a call of `format()`.
+        if start == 0 && pos == template.len() {
+            out.push_str(&result_text(&value.json));
+        } else {
+            out.push_str(&value.text());
+        }
     }
 
     out.push_str(&template[pos..]);

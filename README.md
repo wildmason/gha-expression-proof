@@ -57,7 +57,7 @@ gha-expression-proof eval `
 
 ## Supported Surface
 
-- Literals: `null`, booleans, numbers, hex numbers, and single-quoted strings.
+- Literals: `null`, booleans, numbers, hex and octal numbers, and single-quoted strings.
 - Operators: `!`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `&&`, `||`.
 - Context dereference: `github.ref`, `steps.build.outputs.hash`, `matrix.os`.
 - Index access: `github.event.pull_request.labels[0].name`.
@@ -66,7 +66,17 @@ gha-expression-proof eval `
 - Template interpolation for strings containing one or more `${{ ... }}` expressions.
 - JSON, Markdown, or text receipts.
 
-The expression behavior is modeled from GitHub's Actions expression documentation: <https://docs.github.com/en/actions/reference/workflows-and-actions/expressions>.
+The expression behavior is modeled from GitHub's Actions expression documentation: <https://docs.github.com/en/actions/reference/workflows-and-actions/expressions>. Where the documentation is not exact, the source of GitHub's runner decides: `src/Sdk/DTExpressions2` in [actions/runner](https://github.com/actions/runner) for values and functions, and `packages/glob` in [actions/toolkit](https://github.com/actions/toolkit) for the patterns of `hashFiles`.
+
+## Differences from GitHub
+
+- `toJSON` writes the keys of an object in alphabetical order. GitHub keeps the order in which the keys were added. An object filter (`.*`) on an object gives its values in the same alphabetical order. This difference is on purpose. The only simple repair is the `preserve_order` feature of `serde_json`, and Cargo would then switch that feature on for the whole program that uses this crate.
+- A list or an object that is the whole result is compact JSON text in `result_string` and in `rendered`. GitHub gives the value itself to the workflow, or reports an error where the workflow needs a text.
+- A property or a context that is not there is `null` in an expression, as on GitHub, but the receipt shows an empty string. GitHub also refuses the name of a context that it does not know.
+- `fromJSON` reads strict JSON only. When two keys differ only in case, it keeps both. GitHub keeps the last value.
+- `hashFiles` finds nothing for a pattern that starts with `~/`, because the home folder of the runner is not known.
+- The numbers `NaN` and `Infinity` are a failure.
+- `true`, `false`, and `null` are accepted in every case. GitHub accepts lowercase only.
 
 ## GitHub Action
 

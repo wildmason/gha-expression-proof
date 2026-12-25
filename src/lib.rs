@@ -6,11 +6,13 @@
 
 mod ast;
 mod eval;
+mod hash_files;
 mod lexer;
 mod model;
 mod parser;
 mod render;
 mod template;
+mod text;
 mod value;
 
 pub use eval::{
