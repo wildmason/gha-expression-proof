@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 - Unreleased
+## 2.0.0 - 2026-12-25
 
 - **Breaking:** Replaced the unmaintained `chrono` dependency (`RUSTSEC-2026-0543`) with `jiff`. `EvaluationReceipt::checked_at` now has type `jiff::Timestamp` instead of `chrono::DateTime<chrono::Utc>`.
 - Preserved byte-compatible JSON serialization and deserialization for `EvaluationReceipt::checked_at` (RFC 3339 UTC with trailing `Z` and `0`/`3`/`6`/`9` fractional digits, matching `chrono`'s `SecondsFormat::AutoSi`), keeping `schema_version` at `1`. Text, Markdown, `hashFiles()`, and expression evaluation outputs are unchanged.
