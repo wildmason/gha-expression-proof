@@ -10,7 +10,7 @@ use crate::value::{GhaValue, lookup, loose_compare, loose_equal};
 use crate::{TOOL_NAME, TOOL_VERSION};
 use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8PathBuf;
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
 
@@ -621,7 +621,7 @@ fn receipt(parts: ReceiptParts) -> EvaluationReceipt {
             name: TOOL_NAME.to_owned(),
             version: TOOL_VERSION.to_owned(),
         },
-        checked_at: Utc::now(),
+        checked_at: Timestamp::now(),
         mode: parts.mode.to_owned(),
         expression: parts.expression,
         template: parts.template,

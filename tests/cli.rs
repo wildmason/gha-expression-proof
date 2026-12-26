@@ -167,3 +167,25 @@ fn invalid_expression_fails_with_receipt() {
         .failure()
         .stdout(predicate::str::contains("expression.syntax"));
 }
+
+#[test]
+fn json_receipt_checked_at_uses_chrono_compatible_rfc3339_z_format() {
+    let assert = bin()
+        .args(["eval", "--expr", "true", "--format", "json"])
+        .assert()
+        .success();
+
+    let receipt = serde_json::from_slice::<Value>(&assert.get_output().stdout).unwrap();
+    let checked_at = receipt["checked_at"]
+        .as_str()
+        .expect("checked_at is a JSON string");
+    assert!(checked_at.ends_with('Z'), "must end in Z: {checked_at}");
+    if let Some((_, frac_z)) = checked_at.split_once('.') {
+        let digits = frac_z.strip_suffix('Z').expect("trailing Z");
+        assert!(
+            matches!(digits.len(), 3 | 6 | 9) && digits.bytes().all(|b| b.is_ascii_digit()),
+            "fraction must have 3, 6, or 9 digits (AutoSi): {checked_at}"
+        );
+    }
+    let _: jiff::Timestamp = checked_at.parse().expect("parses as RFC 3339 Timestamp");
+}
