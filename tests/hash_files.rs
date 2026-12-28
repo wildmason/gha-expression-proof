@@ -324,11 +324,22 @@ mod unix {
 
     #[test]
     fn unix_compares_case_and_reads_a_backslash_as_an_escape() {
-        let workspace = Workspace::new(&["B.txt", "a*.txt", "a1.txt", "b.txt"]);
+        let workspace = Workspace::new(&["C.txt", "a*.txt", "a1.txt", "b.txt"]);
         workspace.assert_files(&["b.txt"], &["b.txt"]);
-        workspace.assert_files(&["B.TXT"], &[]);
+        workspace.assert_files(&["B.*"], &[]);
         workspace.assert_files(&["a\\*.txt"], &["a*.txt"]);
-        workspace.assert_files(&["*.txt"], &["B.txt", "a*.txt", "a1.txt", "b.txt"]);
+        workspace.assert_files(&["*.txt"], &["C.txt", "a*.txt", "a1.txt", "b.txt"]);
+    }
+
+    /// The runner asks the disk for a path without a wildcard, and it compares
+    /// the pattern with that same text. So the disk decides about the case, and
+    /// the usual disk of a Mac ignores it.
+    #[test]
+    fn the_disk_decides_about_the_case_of_a_path_without_a_wildcard() {
+        let workspace = Workspace::new(&["b.txt"]);
+        let disk_ignores_case = workspace.path().join("B.TXT").exists();
+        let found: &[&str] = if disk_ignores_case { &["b.txt"] } else { &[] };
+        workspace.assert_files(&["B.TXT"], found);
     }
 
     /// `hashFiles.ts` reads the file at the end of a link. The search does not
